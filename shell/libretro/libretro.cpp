@@ -65,6 +65,7 @@
 #include "cfg/option.h"
 #include "oslib/virtmem.h"
 #include "version.h"
+#include "rt_clock.h"
 #include "oslib/oslib.h"
 
 constexpr char slash = path_default_slash_c();
@@ -3968,4 +3969,13 @@ void os_notify(const char *msg, int durationMs, const char *details)
 	retromsg.msg = msg;
 	retromsg.frames = durationMs / 17;
 	environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &retromsg);
+}
+
+/* retro-trainer's clock (core/rt_clock.h): the wall clock the emulated machine reads from now on,
+   seconds since 1970-01-01 00:00:00 of its civil time; RT_CLOCK_HOST gives the host's back. The
+   AICA's RTC takes it at the next reset, so a frontend sets it before retro_init. Not part of the
+   libretro API. */
+extern "C" RETRO_API void rt_clock_set(int64_t wall)
+{
+	rt_clock_wall = wall;
 }

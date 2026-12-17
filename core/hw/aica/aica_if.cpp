@@ -22,6 +22,9 @@
 #include "aica.h"
 
 #include <ctime>
+#include "rt_clock.h"
+
+int64_t rt_clock_wall = RT_CLOCK_HOST;
 
 namespace aica
 {
@@ -40,6 +43,10 @@ u32 GetRTC_now()
 	if (config::GGPOEnable)
 		// 1/1/70 00:00:00
 		return (20 * 365 + 5) * 24 * 60 * 60;
+
+	// The frontend's clock is a civil time already, with no zone to correct for (rt_clock.h).
+	if (rt_clock_wall != RT_CLOCK_HOST)
+		return (u32)((20 * 365 + 5) * 24 * 60 * 60 + rt_clock_wall);
 
 	// The Dreamcast Epoch time is 1/1/50 00:00 but without support for time zone or DST.
 	// We compute the TZ/DST current time offset and add it to the result

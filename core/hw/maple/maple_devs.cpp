@@ -1,4 +1,5 @@
 #include "maple_devs.h"
+#include "rt_clock.h"
 #include "maple_cfg.h"
 #include "maple_helper.h"
 #include "maple_if.h"
@@ -611,9 +612,9 @@ struct maple_sega_vmu: maple_base
 					{
 						w32(MFID_3_Clock);
 
-						time_t now;
-						time(&now);
-						tm* timenow=localtime(&now);
+						tm now_tm{};
+						rt_clock_localtime(rt_clock_time(), &now_tm);
+						tm* timenow=&now_tm;
 
 						u8* timebuf=dma_buffer_out;
 
@@ -1964,7 +1965,7 @@ struct RFIDReaderWriter : maple_base
 				};
 				memcpy(cardData, VF4_CARD_DATA, sizeof(VF4_CARD_DATA));
 				// Generate random bytes used by vf4 vanilla to make the card id
-				srand(time(0));
+				srand(rt_clock_time());
 				cardData[2] = rand() & 0xff;
 				cardData[4] = rand() & 0xff;
 				cardData[5] = rand() & 0xff;
