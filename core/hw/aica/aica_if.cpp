@@ -46,7 +46,11 @@ u32 GetRTC_now()
 
 	// The frontend's clock is a civil time already, with no zone to correct for (rt_clock.h).
 	if (rt_clock_wall != RT_CLOCK_HOST)
-		return (u32)((20 * 365 + 5) * 24 * 60 * 60 + rt_clock_wall);
+	{
+		u32 now = (u32)((20 * 365 + 5) * 24 * 60 * 60 + rt_clock_wall);
+		NOTICE_LOG(AICA, "rt_clock: the RTC reads the frontend's clock, %08X", now);
+		return now;
+	}
 
 	// The Dreamcast Epoch time is 1/1/50 00:00 but without support for time zone or DST.
 	// We compute the TZ/DST current time offset and add it to the result
