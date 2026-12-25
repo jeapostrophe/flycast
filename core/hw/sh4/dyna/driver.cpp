@@ -388,16 +388,16 @@ void Sh4Recompiler::Init()
 	aot::beginInit();
 	CodeCache = nullptr;
 	TempCodeCache = nullptr;
-	if (aot::imageOnly() || aot::mode() == aot::Emit)
+	if (aot::imageOnly() || aot::toolOnly())
 	{
 		// No executable code cache. Load and Interp run the image's code once Run() admits it
-		// (aot::admit names its stubs); Emit compiles into plain memory it never runs, and exits.
+		// (aot::admit names its stubs); the tools compile into plain memory they never run, and exit.
 		// None of them has a second mapping, so no offset: a stock Init before this one (retro_init's,
 		// with the frontend's dual-mapped pool) left its pool's, and bm_AddBlock would add it to every
 		// installed block's code (aot::install checks).
 		cc_rx_offset = 0;
 #ifdef FEAT_SH4_AOT
-		if (aot::mode() == aot::Emit)
+		if (aot::toolOnly())
 		{
 			void *p = mmap(nullptr, FULL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 			verify(p != MAP_FAILED);
@@ -443,7 +443,7 @@ void Sh4Recompiler::Term()
 {
 	INFO_LOG(DYNAREC, "Sh4Recompiler::Term");
 #ifdef FEAT_SH4_AOT
-	if (aot::mode() == aot::Emit && CodeCache != nullptr)
+	if (aot::toolOnly() && CodeCache != nullptr)
 	{
 		munmap(CodeCache, FULL_SIZE);
 		CodeCache = nullptr;

@@ -19,6 +19,7 @@
 #include "hw/sh4/sh4_mem.h"
 #include "hw/holly/sb.h"
 #include "hw/naomi/naomi_cart.h"
+#include "hw/naomi/naomi_regs.h"
 #include "hw/aica/aica.h"
 #include "hw/aica/aica_if.h"
 #include "hw/pvr/pvr_regs.h"
@@ -49,6 +50,7 @@ static MemChip *flashrom;
 static u32 base_fad = 45150;
 static bool descrambl = false;
 static u32 bootSectors;
+static u32 bootSize;
 extern Disc *disc;
 
 static void reios_pre_init()
@@ -96,6 +98,7 @@ static bool reios_locate_bootfile(const char* bootfile)
 		size -= offset;
 	}
 	bootSectors = size / 2048;
+	bootSize = size;
 
 	if (descrambl)
 	{
@@ -704,6 +707,67 @@ static const std::map<u32, hook_fp*> hooks = {
 
 		{ SYSCALL_ADDR(dc_bios_entrypoint_gd2), gdrom_hle_op },
 };
+
+std::vector<u32> reios_hooks()
+{
+	std::vector<u32> out;
+	for (const auto& h : hooks)
+		// the first is the reset vector, which runs uncached
+		out.push_back(h.first == SYSCALL_ADDR(0xA0000000) ? 0xA0000000 : h.first);
+	return out;
+}
+
+u32 reios_readCartridge(u32 offset, void *to, u32 size)
+{
+	RomBootID id;
+	if (CurrentCartridge == nullptr || !CurrentCartridge->GetBootId(&id))
+		return 0;
+	if (id.romMode != 0)
+		offset |= 0x20000000;
+	CurrentCartridge->WriteMem(NAOMI_ROM_OFFSETL_addr, offset & 0xFFFF, 2);
+	CurrentCartridge->WriteMem(NAOMI_ROM_OFFSETH_addr, offset >> 16, 2);
+	CurrentCartridge->WriteMem(NAOMI_DMA_OFFSETL_addr, offset & 0xFFFF, 2);
+	CurrentCartridge->WriteMem(NAOMI_DMA_OFFSETH_addr, offset >> 16, 2);
+	u32 done = 0;
+	while (done < size)
+	{
+		u32 n = size - done;
+		const void *from = CurrentCartridge->GetDmaPtr(n);
+		if (from == nullptr || n == 0)
+			break;
+		memcpy((u8 *)to + done, from, n);
+		CurrentCartridge->AdvancePtr(n);
+		done += n;
+	}
+	return done;
+}
+
+std::vector<ReiosLoaded> reios_loadBoot()
+{
+	if (settings.platform.isNaomi())
+	{
+		// The cartridge's header lists what the real BIOS copies to RAM, and where the game starts
+		RomBootID id;
+		if (CurrentCartridge == nullptr || !CurrentCartridge->GetBootId(&id))
+			return {};
+		std::vector<ReiosLoaded> out;
+		for (const auto& load : id.gameLoad)
+		{
+			if (load[0] == 0xFFFFFFFF)
+				break;
+			u8 *to = GetMemPtr(load[1], load[2]);
+			if (to == nullptr || reios_readCartridge(load[0], to, load[2]) != load[2])
+				return {};
+			out.push_back({ load[1], load[2] });
+		}
+		p_sh4rcb->cntx.pc = id.gamePC;
+		return out;
+	}
+	if (!settings.platform.isConsole() || ip_meta.isWindowsCE())
+		return {};
+	reios_boot();
+	return { { 0x8C008000, 16 * 2048 }, { 0x8C010000, bootSize } };
+}
 
 void DYNACALL reios_trap(Sh4Context *ctx, u32 op)
 {

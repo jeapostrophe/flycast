@@ -411,7 +411,7 @@ static void configureJitMemory()
 #endif
 
 // retro-trainer HH-35: the SH4 AOT mode (rec-ARM64/aot_arm64.cpp). The Mac's tooling sets it in
-// the environment, FLYCAST_AOT=shape|emit|load|interp with FLYCAST_AOT_IMAGE, FLYCAST_AOT_LOG,
+// the environment, FLYCAST_AOT=shape|emit|find|load|interp with FLYCAST_AOT_IMAGE, FLYCAST_AOT_LOG,
 // FLYCAST_AOT_CORRUPT and FLYCAST_AOT_CORE_UUID, which wins; otherwise the frontend's private
 // `rt_aot_image` option names the image a game runs in interp, and without it the stock
 // recompiler runs. The environment is read at retro_init too, before the recompilers ask for

@@ -25,6 +25,7 @@ enum Mode {
 	Emit,	// re-emit a shape log's blocks into an image, then exit
 	Load,	// run from the image; a block it lacks stops the process
 	Interp,	// run from the image; a block it lacks runs on the interpreter
+	Find,	// list the blocks of the code on the game's disc, then exit (aot_disc.cpp)
 };
 
 // The stubs every AOT-shaped block reaches through the import table, and the mainloop's labels
@@ -39,6 +40,10 @@ enum Stub {
 #undef AOT_STUB_ENUM
 	StubCount
 };
+
+// A block's key: the FPSCR mode it was compiled under, and whether it has an FPU op (a block
+// without one compiles the same under every mode, so it is installed under any).
+constexpr u32 KEY_PR = 1, KEY_SZ = 2, KEY_RTZ = 4, KEY_FPU = 8, KEY_MODE = KEY_PR | KEY_SZ | KEY_RTZ;
 
 constexpr u32 BlockAlign = 16;
 static inline u32 alignBlock(u32 size) { return (size + BlockAlign - 1) & ~(BlockAlign - 1); }
@@ -63,6 +68,10 @@ Mode mode();
 static inline bool shaped() { return mode() != Off; }
 // No code cache: the blocks and the mainloop are the image's.
 static inline bool imageOnly() { return mode() == Load || mode() == Interp; }
+// The Mac's tooling, which runs no game: Init gives it plain memory for its code cache, and Run its
+// work, after which the process exits.
+static inline bool toolOnly() { return mode() == Emit || mode() == Find; }
+[[noreturn]] void findAll(const char *log);
 // Whether imgread should take the content's digest (the image names its game by it).
 bool wantsContentDigest();
 
@@ -100,6 +109,7 @@ static inline Mode configured() { return Off; }
 static inline Mode mode() { return Off; }
 static inline bool shaped() { return false; }
 static inline bool imageOnly() { return false; }
+static inline bool toolOnly() { return false; }
 static inline bool wantsContentDigest() { return false; }
 static inline void beginInit() {}
 static inline bool admit() { return true; }

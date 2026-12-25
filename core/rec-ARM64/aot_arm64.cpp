@@ -21,6 +21,8 @@
 	  processes load the core at different slides, so a host address in any block would differ),
 	  writes `image`.code and `image`.meta, and exits the process (emitAll). `corrupt` names a
 	  block to emit from wrong bytes while the meta keeps its true ones (the red receipt).
+	- Find: lists every block of the code on the game's disc to `log`, with no run behind it, and
+	  exits the process (aot_disc.cpp).
 	- Load: no code cache; the mainloop and blocks are the image's, a block installed where the
 	  JIT would compile one, when the image holds the block for that address whose bytes guest
 	  memory holds now (and, for a block with an FPU op, whose FPSCR mode is the current one); a
@@ -126,9 +128,6 @@ static_assert(sizeof(ImageHeader) == 104, "the header's size is part of VERSION"
 constexpr u32 MAGIC = 0x31415452;	// "RTA1"
 constexpr u32 VERSION = 3;
 
-// A block's key: the FPSCR mode it was compiled under, and whether it has an FPU op (a block
-// without one compiles the same under every mode, so it is installed under any).
-constexpr u32 KEY_PR = 1, KEY_SZ = 2, KEY_RTZ = 4, KEY_FPU = 8, KEY_MODE = KEY_PR | KEY_SZ | KEY_RTZ;
 constexpr u32 KEYS_KNOWN = KEY_MODE | KEY_FPU;
 
 static u32 modeKey(const fpscr_t& f)
@@ -173,7 +172,7 @@ static struct {
 	std::atomic<bool> admitted;
 	std::atomic<u64> found, missed, interpreted;
 	std::vector<bool> foundBlocks;			// by place in imageBlocks
-	std::unordered_set<u64> missedBlocks;	// address, and the FPSCR mode of one with an FPU op
+	std::unordered_set<u64> missedBlocks;	// fnv64 of address, key and bytes
 
 	void reset(size_t imageSize)
 	{
@@ -220,8 +219,10 @@ void configure(const char *mode, const char *image, const char *log, u32 corrupt
 			m = Shape;
 		else if (!strcmp(mode, "emit"))
 			m = Emit;
+		else if (!strcmp(mode, "find"))
+			m = Find;
 		else
-			AOT_CHECK(false, "the mode %s is none of load, interp, shape, emit", mode);
+			AOT_CHECK(false, "the mode %s is none of load, interp, shape, emit, find", mode);
 #else
 		else
 			AOT_CHECK(false, "the mode %s is neither load nor interp, the only ones a device core has", mode);
@@ -901,6 +902,14 @@ static void runDivision(Sh4Context *ctx, const InterpBlock::Division& d)
 	ctx->sr.T = T;
 }
 
+// e was decoded because the image has no such block
+static void countMissed(const InterpBlock& e)
+{
+	const u32 id[2] = { e.vaddr, e.key };
+	if (game.missedBlocks.insert(fnv(fnv(FNV_BASIS, id, sizeof id), e.bytes.data(), e.size)).second)
+		game.missed++;
+}
+
 static DynarecCodeEntryPtr runInterp(InterpBlock& e)
 {
 	Sh4Context *ctx = &Sh4cntx;
@@ -912,6 +921,7 @@ static DynarecCodeEntryPtr runInterp(InterpBlock& e)
 			interpBlocks.erase(fpcbSlot(e.vaddr));
 			return (DynarecCodeEntryPtr)stub(StubDoInterrupts);
 		}
+		countMissed(e);
 	}
 	int cc = ctx->cycle_counter;
 	if (cc < 0)	// the prologue's `cmp w1, 0; b.pl`: a counter of exactly 0 runs the block
@@ -1006,8 +1016,7 @@ DynarecCodeEntryPtr miss(u32 pc)
 	InterpBlock e;
 	if (!decode(pc, e))
 		return (DynarecCodeEntryPtr)stub(StubDoInterrupts);
-	if (game.missedBlocks.insert(pc | (u64)e.key << 32).second)
-		game.missed++;
+	countMissed(e);
 	return runInterp(interpBlocks.emplace(fpcbSlot(pc), std::move(e)).first->second);
 }
 
@@ -1280,6 +1289,11 @@ bool admit()
 #ifdef AOT_TOOLING
 	if (active == Emit)
 		emitAll();
+	if (active == Find)
+	{
+		AOT_CHECK(!cfg.log.empty(), "find needs a log to write");
+		findAll(cfg.log.c_str());
+	}
 #endif
 	if (!imageOnly())
 	{

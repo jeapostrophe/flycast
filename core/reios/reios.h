@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.h"
+#include <vector>
 #include "hw/flashrom/flashrom.h"
 
 void reios_init();
@@ -14,6 +15,17 @@ struct Sh4Context;
 void DYNACALL reios_trap(Sh4Context *ctx, u32 op);
 
 void reios_disk_id();
+
+// For the SH4 AOT's finder (rec-ARM64/aot_disc.cpp): boots as a console's reset does here, and says
+// what that loaded, as the CPU addresses it, the pc being where the disc's code starts; and the
+// addresses the stand-in BIOS answers calls at. For a NAOMI game, what its header has the real BIOS
+// load. Empty where this can't say: a disc that starts in Windows CE's loader, an Atomiswave or System
+// SP game, a header that doesn't load.
+struct ReiosLoaded { u32 start, size; };
+std::vector<ReiosLoaded> reios_loadBoot();
+std::vector<u32> reios_hooks();
+// The cartridge as its DMA reads it, decrypted and mapped as its header says: the bytes read.
+u32 reios_readCartridge(u32 offset, void *to, u32 size);
 
 struct ip_meta_t
 {
