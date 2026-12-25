@@ -1,8 +1,8 @@
 /*
 	retro-trainer PLAN RT-132: where a game's SH4 blocks start, found from its disc alone, with no run
-	of the game. The mode Find (aot_arm64.cpp's header; the Mac's tooling) boots the stand-in BIOS
-	(reios), which loads the disc's boot sectors and its boot file as it does for a run, finds every
-	entry the code there can be shown to have, writes them to `log` and exits the process.
+	of the game. findDisc, for the modes Find and Emit (aot_arm64.cpp's header; the Mac's tooling), boots
+	the stand-in BIOS (reios), which loads the disc's boot sectors and its boot file as it does for a run,
+	and finds every entry the code there can be shown to have.
 
 	An *entry* is an address the recompiler can be asked for a block at. From some roots, the search
 	decodes the block at each as the recompiler would (RuntimeBlockInfo::Setup, under every FPSCR mode
@@ -21,7 +21,8 @@
 	*Plausible* code (plausible()) is what holds no unlisted opcode and no run of zeros for some way on
 	(0x0000 decodes, as a nop, so without the second a file's empty space is code from every address
 	in it). Data taken for code
-	costs an image space and nothing else: a block is installed only where a run asks for one.
+	costs an image space: a block is installed only where a run asks for one. (But the emit refuses an
+	image where such data leads, further on than plausible() looks, to what is no code.)
 
 	What it can't see: code the game loads later from another file, which it does not look for; and
 	an address computed some other way.
@@ -29,10 +30,10 @@
 	The log, one line an entry: address, KEY_FPU if it has an FPU op, its bytes, its Why, and its words.
 	A block with an FPU op is listed as the mode with no bit set forms it; where another mode cuts it
 	elsewhere, what follows that cut is an entry too. Then `#` lines that count what was found and what
-	was left uncovered. The process exits 0, or 3, no log written, when nothing was loaded to search.
+	was left uncovered. Where nothing was loaded to search the process exits 3, no log written.
  */
 #include "types.h"
-#include "aot_arm64.h"
+#include "aot_image.h"
 #if defined(FEAT_SH4_AOT) && !defined(TARGET_IPHONE)
 #include "hw/sh4/dyna/blockmanager.h"
 #include "hw/sh4/dyna/decoder_opcodes.h"
@@ -107,12 +108,21 @@ public:
 			;
 	}
 
+	DiscCode result()
+	{
+		DiscCode out{};
+		for (u32 a : sorted())
+			out.entries.push_back({ a, at(a).fpu });
+		cover();
+		for (size_t s = 0; s < segments.size(); s++)
+			for (size_t i = 0; i < covered[s].size(); i++)
+				out.returnsUncovered += returnUncovered(s, i);
+		return out;
+	}
+
 	void write(FILE *f)
 	{
-		std::vector<u32> order;
-		for (const auto& e : entries)
-			order.push_back(e.first);
-		std::sort(order.begin(), order.end());
+		const std::vector<u32> order = sorted();
 		std::array<u32, WhyCount> n{};
 		u32 fpu = 0;
 		for (u32 a : order)
@@ -145,7 +155,7 @@ public:
 				else
 				{
 					other++;
-					returns += w == OpRts && codePage(s, i);
+					returns += returnUncovered(s, i);
 				}
 			}
 			fprintf(f, "# %08x-%08x halfwords: code %u, constants code loads %u, padding %u, other %u; returns uncovered among code %u\n",
@@ -576,6 +586,20 @@ private:
 		return pageCode[segment][halfword / PageWords] >= CodePageWords;
 	}
 
+	bool returnUncovered(size_t segment, size_t halfword) const
+	{
+		return covered[segment][halfword] == 0 && word(segments[segment].start + 2 * (u32)halfword) == OpRts && codePage(segment, halfword);
+	}
+
+	std::vector<u32> sorted() const
+	{
+		std::vector<u32> order;
+		for (const auto& e : entries)
+			order.push_back(e.first);
+		std::sort(order.begin(), order.end());
+		return order;
+	}
+
 	// In each uncovered stretch, the first plausible code
 	std::vector<u32> gapStarts()
 	{
@@ -604,7 +628,7 @@ private:
 
 }	// namespace
 
-[[noreturn]] void findAll(const char *log)
+DiscCode findDisc(const std::string& log)
 {
 	Finder finder;
 	if (!finder.load())
@@ -613,15 +637,17 @@ private:
 		fflush(stderr);
 		_exit(3);
 	}
-	FILE *f = fopen(log, "w");
-	if (f == nullptr)
-		die("flycast AOT find: cannot write the log");
 	finder.find();
-	finder.write(f);
-	fclose(f);
-	fprintf(stderr, "flycast AOT find: written to %s\n", log);
-	fflush(stderr);
-	_exit(0);
+	DiscCode code = finder.result();
+	if (!log.empty())
+	{
+		FILE *f = fopen(log.c_str(), "w");
+		AOT_CHECK(f != nullptr, "cannot write %s", log.c_str());
+		finder.write(f);
+		fclose(f);
+		fprintf(stderr, "flycast AOT find: written to %s\n", log.c_str());
+	}
+	return code;
 }
 
 }	// namespace aot

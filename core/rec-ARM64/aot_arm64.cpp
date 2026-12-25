@@ -16,16 +16,16 @@
 	  it is installed.) Every compiled block is logged to `log` (blockCompiled). Configured from
 	  the environment at retro_init, every AOT mode denies the ARM7 and DSP recompilers their JIT,
 	  so that a Shape run and an image's run differ in the SH4 only.
-	- Emit: re-compiles each distinct block of a Shape log from its logged bytes into plain RW
-	  memory, checks its code against the JIT's (length and fnv64, and the stubs' too: the two
-	  processes load the core at different slides, so a host address in any block would differ),
-	  writes `image`.code and `image`.meta, and exits the process (emitAll). `corrupt` names a
-	  block to emit from wrong bytes while the meta keeps its true ones (the red receipt).
+	- Emit: compiles every block of the code on the game's disc into plain RW memory, writes
+	  `image`.code and `image`.meta, and exits the process (aot_emit.cpp). `corrupt` names a block to
+	  emit from wrong bytes while the meta keeps its true ones (the red receipt).
 	- Find: lists every block of the code on the game's disc to `log`, with no run behind it, and
 	  exits the process (aot_disc.cpp).
+	- Check: runs every block of `image` and the interpreter of misses from the same made-up registers
+	  and memory, says where they differ, and exits the process (aot_check.cpp).
 	- Load: no code cache; the mainloop and blocks are the image's, a block installed where the
 	  JIT would compile one, when the image holds the block for that address whose bytes guest
-	  memory holds now (and, for a block with an FPU op, whose FPSCR mode is the current one); a
+	  memory holds now (and that serves the current FPSCR mode); a
 	  block the image lacks stops the process. The SH4 maps no executable memory.
 	- Interp: Load, but a block the image lacks runs on the interpreter, charged the cycles the
 	  decoder counts for it once at entry, as the recompiler charges them (runInterp), not the
@@ -39,7 +39,7 @@
  */
 #include "types.h"
 
-#include "aot_arm64.h"
+#include "aot_image.h"
 #ifdef FEAT_SH4_AOT
 #include "arm64_unwind.h"
 #include "hw/sh4/dyna/ngen.h"
@@ -86,17 +86,16 @@ extern u32 unprotected_blocks;
 namespace aot
 {
 
-#define AOT_CHECK(cond, ...) do { if (!(cond)) { \
-		fprintf(stderr, "flycast AOT: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); \
-		fflush(stderr); die("flycast AOT check failed"); } } while (0)
-
 /*
 	**The image format: this is its one home** (retro-trainer's cores/README.md, "AOT images", says
 	how an image is made, keyed and shipped). Its meta, little-endian, is this header (the same
-	104 bytes, magic and version as mupen64plus_next's, so retro-trainer's tools read both), then
+	104 bytes and magic as mupen64plus_next's, so retro-trainer's tools read both; VERSION is this core's
+	own), then
 	  u32 stub_size, u32 stub_off[StubCount]   the mainloop's code, at the start of the code
-	  per block: u32 vaddr, key (KEY_*), size (its bytes), code_off, code_len,
+	  per block: u32 vaddr, key (KEY_FPU, and the set of FPSCR modes it serves from KEY_MODES_SHIFT
+	             up: every mode for a block with no FPU op), size (its bytes), code_off, code_len,
 	             then its bytes, padded to whole u32s
+	  (an address has a block for each piece of code its modes come out as, no mode in two of them)
 	and its code is the stubs' bytes, then each block's at its code_off (BlockAlign apart).
 	A load refuses an image unless each checked field is this core's (checkHeader, which names the
 	first that differs, with both values).
@@ -126,11 +125,12 @@ struct ImageHeader {
 };
 static_assert(sizeof(ImageHeader) == 104, "the header's size is part of VERSION");
 constexpr u32 MAGIC = 0x31415452;	// "RTA1"
-constexpr u32 VERSION = 3;
+// 3 was one mode a block, made from runs; 8 and the numbers before it are the Dolphin fork's
+constexpr u32 VERSION = 9;
 
-constexpr u32 KEYS_KNOWN = KEY_MODE | KEY_FPU;
+constexpr u32 KEYS_KNOWN = AllModes << KEY_MODES_SHIFT | KEY_FPU;
 
-static u32 modeKey(const fpscr_t& f)
+u32 modeKey(const fpscr_t& f)
 {
 	return (f.PR ? KEY_PR : 0) | (f.SZ ? KEY_SZ : 0) | (f.RM == 1 ? KEY_RTZ : 0);
 }
@@ -141,7 +141,7 @@ static u32 blockKey(const RuntimeBlockInfo& block)
 	return block.has_fpu_op ? modeKey(block.fpu_cfg) | KEY_FPU : 0;
 }
 
-static fpscr_t keyFpscr(u32 key)
+fpscr_t keyFpscr(u32 key)
 {
 	fpscr_t f{};
 	f.PR = (key & KEY_PR) != 0;
@@ -162,7 +162,7 @@ static struct {
 static Mode active = Off;
 
 static struct {
-	unsigned long compiled, installs, misses, interpRuns, interpInsns, checkFails, emitDiffers;
+	unsigned long compiled, installs, misses, interpRuns, interpInsns, checkFails;
 } stats;
 
 // The admitted image's counts for the frontend (counts()), since the game loaded. `stats` counts for
@@ -358,6 +358,18 @@ u32 slotOfOpcode(u16 op)
 u32 slotOfStub(Stub s)
 {
 	return firstStubSlot + s;
+}
+
+u32 slotNamed(const char *name)
+{
+	auto it = std::find(importNames.begin(), importNames.end(), name);
+	AOT_CHECK(it != importNames.end(), "no import is named %s", name);
+	return (u32)(it - importNames.begin());
+}
+
+std::vector<void *> importsCopy()
+{
+	return importTable;
 }
 
 void setStub(Stub s, void *addr)
@@ -591,17 +603,12 @@ static void vmReport(const char *when)
 
 /**** Load and Interp: the image ****/
 
-struct ImageBlock {
-	u32 vaddr, key, size, codeOff, codeLen;
-	const u16 *bytes;
-};
-
 // An image block whose own check failed though its bytes were found in guest memory (a corrupt
 // image): never installed again, so the miss it leaves runs on the interpreter or stops a load.
 static const u8 *badCode;
 static void *imageLib;
-static const u8 *imageCode;
-static std::vector<ImageBlock> imageBlocks;	// by vaddr
+const u8 *imageCode;
+std::vector<ImageBlock> imageBlocks;
 static std::string imagePath;
 static Arm64UnwindInfo imageUnwinder;
 static std::vector<u8> imageFde;
@@ -704,10 +711,10 @@ static std::string openImage(const std::string& path)
 			why = "meta: block " + std::to_string(i) + " overruns the code";
 			goto refuse;
 		}
-		if (b.key & ~KEYS_KNOWN)
+		if ((b.key & ~KEYS_KNOWN) || !(b.key >> KEY_MODES_SHIFT) || (!b.fpu() && b.key != AllModes << KEY_MODES_SHIFT))
 		{
 			char k[160];
-			snprintf(k, sizeof k, "block_flags: block %u (%08x) has key %#x, this core knows %#x", i, b.vaddr, b.key, KEYS_KNOWN);
+			snprintf(k, sizeof k, "block_flags: block %u (%08x) has key %#x, which this core does not read", i, b.vaddr, b.key);
 			why = k;
 			goto refuse;
 		}
@@ -752,9 +759,7 @@ static const ImageBlock *findBlock(u32 pc)
 	const u32 mode = modeKey(Sh4cntx.fpscr);
 	for (; it != imageBlocks.end() && it->vaddr == pc; ++it)
 	{
-		if ((it->key & KEY_FPU) && (it->key & KEY_MODE) != mode)
-			continue;
-		if (imageCode + it->codeOff != badCode && guestHolds(pc, it->bytes, it->size))
+		if (it->serves(mode) && imageCode + it->codeOff != badCode && guestHolds(pc, it->bytes, it->size))
 			return &*it;
 	}
 	return nullptr;
@@ -768,8 +773,8 @@ static DynarecCodeEntryPtr install(const ImageBlock& b)
 	rbi->code = (DynarecCodeEntryPtr)(imageCode + b.codeOff);
 	rbi->host_code_size = b.codeLen;
 	rbi->sh4_code_size = b.size;
-	rbi->fpu_cfg = keyFpscr(b.key);
-	rbi->has_fpu_op = (b.key & KEY_FPU) != 0;
+	rbi->fpu_cfg = Sh4cntx.fpscr;
+	rbi->has_fpu_op = b.fpu();
 	rbi->guest_cycles = rbi->guest_opcodes = rbi->host_opcodes = 0;
 	rbi->temp_block = false;
 	rbi->read_only = false;
@@ -796,13 +801,6 @@ static DynarecCodeEntryPtr install(const ImageBlock& b)
 
 /**** Interp: a block the image lacks, run on the interpreter ****/
 
-struct InterpBlock {
-	u32 vaddr, key, size, cycles;
-	BlockEndType type;
-	std::vector<u16> bytes;
-	struct Division { u32 pc, reg[3]; bool isSigned; };
-	std::vector<Division> divisions;	// where the decoder folds one (dec_FoldsDivision)
-};
 // A folded division's extent: its div0u or div0s and the 32 rotcl/div1 pairs (MatchDiv32's 65)
 constexpr u32 FoldedDivisionBytes = 65 * 2;
 
@@ -820,7 +818,7 @@ static u32 fpcbSlot(u32 pc)
 
 // Decode the block at pc as rdv_CompilePC would, for its extent and its cycles; false when the
 // decoder raised an exception instead (Setup has then run it, as a compile would have).
-static bool decode(u32 pc, InterpBlock& e)
+bool decode(u32 pc, InterpBlock& e)
 {
 	RuntimeBlockInfo rbi;
 	if (!rbi.Setup(pc, Sh4cntx.fpscr))
@@ -910,7 +908,7 @@ static void countMissed(const InterpBlock& e)
 		game.missed++;
 }
 
-static DynarecCodeEntryPtr runInterp(InterpBlock& e)
+DynarecCodeEntryPtr runInterp(InterpBlock& e)
 {
 	Sh4Context *ctx = &Sh4cntx;
 	if (!guestHolds(e.vaddr, e.bytes.data(), e.size))
@@ -1003,7 +1001,7 @@ DynarecCodeEntryPtr miss(u32 pc)
 		Sh4Recompiler::Instance->ResetCache();
 	if (const ImageBlock *b = findBlock(pc))
 	{
-		if ((b->key & KEY_FPU) && Sh4cntx.sr.FD == 1)
+		if (b->fpu() && Sh4cntx.sr.FD == 1)
 		{
 			// the decoder's: an FPU op with the FPU disabled raises the exception, not a block
 			Do_Exception(pc, Sh4Ex_FpuDisabled);
@@ -1044,204 +1042,23 @@ void resetCache()
 	retiredInterpBlocks.swap(interpBlocks);
 }
 
-/**** Emit ****/
-
 #ifdef AOT_TOOLING
-struct Record {
-	u32 vaddr, key, size, codeLen;
-	u64 hash;
-	std::vector<u16> bytes;
-	bool operator<(const Record& o) const {
-		if (vaddr != o.vaddr) return vaddr < o.vaddr;
-		if (key != o.key) return key < o.key;
-		return bytes < o.bytes;
-	}
-	bool sameBlock(const Record& o) const { return vaddr == o.vaddr && key == o.key && bytes == o.bytes; }
-};
-
-static void putWords(std::vector<u32>& out, const std::vector<u16>& bytes)
+std::string imageHeader(u32 nblocks, u32 codeSize, const u8 *coreUuid)
 {
-	for (size_t i = 0; i < bytes.size(); i += 2)
-		out.push_back(bytes[i] | (i + 1 < bytes.size() ? (u32)bytes[i + 1] << 16 : 0));
-}
-
-// The red receipt: the first `add #imm,Rn` or `mov #imm,Rn` of the block, its immediate one higher
-static bool corruptBytes(std::vector<u16>& bytes)
-{
-	for (u16& op : bytes)
-		if ((op & 0xf000) == 0x7000 || (op & 0xf000) == 0xe000)
-		{
-			op = (op & 0xff00) | ((op + 1) & 0xff);
-			return true;
-		}
-	return false;
-}
-
-// Put bytes at vaddr in guest memory, for the decoder to read; false when they would not stay
-// there (ROM that holds other bytes).
-static bool placeBytes(u32 vaddr, const std::vector<u16>& bytes)
-{
-	for (size_t i = 0; i < bytes.size(); i++)
-	{
-		u32 a = vaddr + 2 * (u32)i;
-		if (IReadMem16(a) != bytes[i])
-			addrspace::write16(a, bytes[i]);
-		if (IReadMem16(a) != bytes[i])
-			return false;
-	}
-	return true;
-}
-
-/* Re-emit each distinct block of the Shape log cfg.log into the image cfg.image (.code, .meta),
-   checking each against the JIT's own compile of it, then exit the process: 0 when the image was
-   written, 3 when a block re-emits otherwise than the JIT ran it (or the JIT compiled one block
-   two ways, or the stubs differ), 4 when a block could not be placed or decoded; on 3 or 4 no
-   image is left behind. */
-[[noreturn]] static void emitAll()
-{
-	AOT_CHECK(!cfg.log.empty() && !cfg.image.empty(), "emit needs a log to read and an image to write");
-	FILE *f = fopen(cfg.log.c_str(), "r");
-	AOT_CHECK(f != nullptr, "cannot read %s", cfg.log.c_str());
-	std::vector<Record> recs;
-	u32 logStubSize = 0;
-	unsigned long long logStubHash = 0;
-	char line[1 << 16];
-	while (fgets(line, sizeof line, f))
-	{
-		if (!strncmp(line, "stubs ", 6))
-		{
-			AOT_CHECK(sscanf(line + 6, "%u %llx", &logStubSize, &logStubHash) == 2, "a bad stubs line in %s", cfg.log.c_str());
-			continue;
-		}
-		Record r;
-		unsigned long long hash;
-		int n;
-		AOT_CHECK(sscanf(line, "%x %x %u %u %llx%n", &r.vaddr, &r.key, &r.size, &r.codeLen, &hash, &n) == 5,
-				"a bad record in %s: %.60s", cfg.log.c_str(), line);
-		r.hash = hash;
-		const char *s = line + n;
-		for (u32 i = 0; i < r.size; i += 2)
-		{
-			unsigned w;
-			int m;
-			AOT_CHECK(sscanf(s, " %x%n", &w, &m) == 1, "a short record in %s", cfg.log.c_str());
-			r.bytes.push_back((u16)w);
-			s += m;
-		}
-		recs.push_back(std::move(r));
-	}
-	fclose(f);
-	std::sort(recs.begin(), recs.end());
-
-	// the stubs, as the JIT generated them
-	sh4Dynarec->allocateBlock();	// generates the mainloop, into this process's plain memory
-	const u64 stubHash = fnv(FNV_BASIS, stubCode, stubSize);
-	if (stubSize != logStubSize || stubHash != logStubHash)
-	{
-		fprintf(stderr, "flycast AOT emit: the stubs are %u bytes %016llx, the JIT's were %u bytes %016llx\n",
-				stubSize, (unsigned long long)stubHash, logStubSize, logStubHash);
-		stats.emitDiffers++;
-	}
-	std::vector<u8> code(stubCode, stubCode + stubSize);
-	std::vector<u32> meta;
-	meta.push_back(stubSize);
-	const u8 *base = rdv_CodeBase();
-	for (u32 s = 0; s < StubCount; s++)
-		meta.push_back((u32)((const u8 *)stub((Stub)s) - base));
-	const u32 at = rdv_CodeOffset();	// past the stubs, aligned as Shape aligns the first block
-
-	unsigned long unique = 0, skipped = 0, corrupted = 0;
-	for (size_t i = 0; i < recs.size(); i++)
-	{
-		const Record& r = recs[i];
-		if (i > 0 && r.sameBlock(recs[i - 1]))
-		{
-			if (r.hash != recs[i - 1].hash || r.codeLen != recs[i - 1].codeLen)
-			{
-				if (stats.emitDiffers++ < 10)
-					fprintf(stderr, "flycast AOT emit: the JIT compiled %08x two ways: %u bytes %016llx and %u bytes %016llx\n",
-							r.vaddr, recs[i - 1].codeLen, (unsigned long long)recs[i - 1].hash, r.codeLen, (unsigned long long)r.hash);
-			}
-			continue;
-		}
-		unique++;
-		std::vector<u16> source = r.bytes;
-		const bool corrupt = cfg.corrupt != 0 && r.vaddr == cfg.corrupt && corrupted == 0;
-		if (corrupt)
-		{
-			AOT_CHECK(corruptBytes(source), "the block at %08x holds no add #imm or mov #imm to corrupt", r.vaddr);
-			fprintf(stderr, "flycast AOT emit: %08x re-emitted from corrupted bytes, on purpose\n", r.vaddr);
-			corrupted++;
-		}
-		if (!placeBytes(r.vaddr, source))
-		{
-			if (skipped++ < 10)
-				fprintf(stderr, "flycast AOT emit: %08x: guest memory there will not hold the block's bytes\n", r.vaddr);
-			continue;
-		}
-		Sh4cntx.sr.FD = 0;
-		RuntimeBlockInfo *rbi = sh4Dynarec->allocateBlock();
-		if (!rbi->Setup(r.vaddr, keyFpscr(r.key)) || rbi->sh4_code_size != r.size
-				|| rbi->has_fpu_op != ((r.key & KEY_FPU) != 0))
-		{
-			if (skipped++ < 10)
-				fprintf(stderr, "flycast AOT emit: %08x decodes otherwise than the log says\n", r.vaddr);
-			delete rbi;
-			continue;
-		}
-		// the corrupted block computes from the wrong bytes and checks the true ones, so it
-		// installs and runs (CheckBlock reads guest memory as the block compiles)
-		if (corrupt)
-			placeBytes(r.vaddr, r.bytes);
-		const u8 *blockCode = (const u8 *)rdv_CompileAt(rbi, at);
-		const u32 len = rbi->host_code_size;
-		const u64 h = fnv(FNV_BASIS, blockCode, len);
-		if (!corrupt && (len != r.codeLen || h != r.hash))
-		{
-			if (stats.emitDiffers++ < 10)
-				fprintf(stderr, "flycast AOT emit: %08x re-emits as %u bytes %016llx, the JIT ran %u bytes %016llx\n",
-						r.vaddr, len, (unsigned long long)h, r.codeLen, (unsigned long long)r.hash);
-		}
-		code.resize(alignBlock((u32)code.size()));
-		const u32 off = (u32)code.size();
-		code.insert(code.end(), blockCode, blockCode + len);
-		meta.push_back(r.vaddr);
-		meta.push_back(r.key);
-		meta.push_back(r.size);
-		meta.push_back(off);
-		meta.push_back(len);
-		putWords(meta, r.bytes);	// the true bytes, the ones guest memory must hold to install it
-		delete rbi;
-	}
-	const int status = stats.emitDiffers ? 3 : skipped ? 4 : 0;
-	fprintf(stderr, "flycast AOT emit: %zu records, %lu blocks, %lu emitted (%zu bytes of code), %lu skipped, %lu differ from the JIT's\n",
-			recs.size(), unique, unique - skipped, code.size(), skipped, stats.emitDiffers);
-	const std::string codePath = cfg.image + ".code", metaPath = cfg.image + ".meta";
-	if (status != 0)
-	{
-		unlink(codePath.c_str());
-		unlink(metaPath.c_str());
-		fprintf(stderr, "flycast AOT emit: no image written\n");
-		fflush(stderr);
-		_exit(status);
-	}
 	ImageHeader h;
 	const char *gap;
 	layoutHash(&gap);
 	AOT_CHECK(gap == nullptr, "AOT_CONTEXT lists no member before %s, which Sh4Context has: add it", gap);
-	AOT_CHECK(!makeHeader(h, (u32)(unique - skipped), (u32)code.size(), cfg.hasCoreUuid ? cfg.coreUuid : nullptr),
+	AOT_CHECK(!makeHeader(h, nblocks, codeSize, coreUuid),
 			"this core has no LC_UUID or the game no content digest, so the image could name neither");
 	fprintf(stderr, "flycast AOT emit: an image for core %s and the game %s, emitted by core %s\n",
 			formatUuid(h.core_uuid).c_str(), formatUuid(h.rom_md5).c_str(), formatUuid(h.emit_uuid).c_str());
-	f = fopen(codePath.c_str(), "wb");
-	AOT_CHECK(f != nullptr && fwrite(code.data(), 1, code.size(), f) == code.size(), "cannot write %s", codePath.c_str());
-	fclose(f);
-	f = fopen(metaPath.c_str(), "wb");
-	AOT_CHECK(f != nullptr && fwrite(&h, sizeof h, 1, f) == 1 && fwrite(meta.data(), 4, meta.size(), f) == meta.size(),
-			"cannot write %s", metaPath.c_str());
-	fclose(f);
-	fflush(stderr);
-	_exit(0);
+	return std::string((const char *)&h, sizeof h);
+}
+
+std::vector<u8> stubsCode()
+{
+	return std::vector<u8>(stubCode, stubCode + stubSize);
 }
 #endif
 
@@ -1252,7 +1069,7 @@ static void endOfRun()
 	if (active == Off)
 		return;
 	fprintf(stderr, "flycast AOT %s: %lu compiled, %lu installed, %lu missed, %lu interpreted runs (%lu instructions), %lu check failures\n",
-			active == Shape ? "shape" : active == Emit ? "emit" : active == Load ? "load" : "interp",
+			active == Shape ? "shape" : active == Load ? "load" : "interp",
 			stats.compiled, stats.installs, stats.misses, stats.interpRuns, stats.interpInsns, stats.checkFails);
 	vmReport("end of run");
 }
@@ -1288,11 +1105,13 @@ bool admit()
 	AOT_CHECK(!mmu_enabled(), "the MMU is on: AOT-shaped blocks are for games without it");
 #ifdef AOT_TOOLING
 	if (active == Emit)
-		emitAll();
+		emitDisc({ cfg.image, cfg.log, cfg.corrupt, cfg.hasCoreUuid ? cfg.coreUuid : nullptr });
 	if (active == Find)
 	{
 		AOT_CHECK(!cfg.log.empty(), "find needs a log to write");
-		findAll(cfg.log.c_str());
+		findDisc(cfg.log);
+		fflush(stderr);
+		_exit(0);
 	}
 #endif
 	if (!imageOnly())

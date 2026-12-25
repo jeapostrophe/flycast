@@ -22,7 +22,8 @@ namespace aot
 enum Mode {
 	Off,	// the stock recompiler
 	Shape,	// the JIT, emitting AOT-shaped blocks, each logged
-	Emit,	// re-emit a shape log's blocks into an image, then exit
+	Emit,	// compile the blocks of the code on the game's disc into an image, then exit (aot_emit.cpp)
+	Check,	// run each block of the image against the interpreter, then exit (aot_check.cpp)
 	Load,	// run from the image; a block it lacks stops the process
 	Interp,	// run from the image; a block it lacks runs on the interpreter
 	Find,	// list the blocks of the code on the game's disc, then exit (aot_disc.cpp)
@@ -42,8 +43,10 @@ enum Stub {
 };
 
 // A block's key: the FPSCR mode it was compiled under, and whether it has an FPU op (a block
-// without one compiles the same under every mode, so it is installed under any).
+// without one compiles the same under every mode, so it is installed under any). In an image's record
+// the mode is instead a set, a bit for each mode the one piece of code serves, from KEY_MODES_SHIFT up.
 constexpr u32 KEY_PR = 1, KEY_SZ = 2, KEY_RTZ = 4, KEY_FPU = 8, KEY_MODE = KEY_PR | KEY_SZ | KEY_RTZ;
+constexpr u32 ModeCount = KEY_MODE + 1, AllModes = (1 << ModeCount) - 1, KEY_MODES_SHIFT = 16;
 
 constexpr u32 BlockAlign = 16;
 static inline u32 alignBlock(u32 size) { return (size + BlockAlign - 1) & ~(BlockAlign - 1); }
@@ -51,9 +54,9 @@ static inline u32 alignBlock(u32 size) { return (size + BlockAlign - 1) & ~(Bloc
 #ifdef FEAT_SH4_AOT
 
 // From the frontend (libretro.cpp, at each game load): the mode the next Init puts in force, the
-// image a Load or Interp runs, the log Shape writes and Emit reads, and for Emit the LC_UUID of the
-// core build that will load the image (none: this one). `corrupt`: Emit's address of a block to
-// emit wrongly, Interp's number of cycles to charge too many per interpreted block (red receipts).
+// image Emit writes and the others run, the log Shape, Find and (where given one) Emit write, and for
+// Emit the LC_UUID of the core build that will load the image (none: this one). `corrupt`: Emit's
+// address of a block to emit wrongly, Interp's number of cycles to charge too many per interpreted block (red receipts).
 void configure(const char *mode, const char *image, const char *log, u32 corrupt, const char *coreUuid);
 // What the core did with the image, once per decision (admit()'s): true while one is waiting for
 // the frontend, which retro_run hands it on the frontend's thread.
@@ -67,16 +70,15 @@ Mode mode();
 // Blocks hold no host address, are never linked, and each checks its own bytes.
 static inline bool shaped() { return mode() != Off; }
 // No code cache: the blocks and the mainloop are the image's.
-static inline bool imageOnly() { return mode() == Load || mode() == Interp; }
+static inline bool imageOnly() { return mode() == Load || mode() == Interp || mode() == Check; }
 // The Mac's tooling, which runs no game: Init gives it plain memory for its code cache, and Run its
 // work, after which the process exits.
 static inline bool toolOnly() { return mode() == Emit || mode() == Find; }
-[[noreturn]] void findAll(const char *log);
 // Whether imgread should take the content's digest (the image names its game by it).
 bool wantsContentDigest();
 
 // Sh4Recompiler::Init: put the configured mode in force; Sh4Recompiler::Run: true when the
-// mainloop may run (Emit writes its image and exits here; an image refused runs the interpreter).
+// mainloop may run (a tool does its work and exits here; an image refused runs the interpreter).
 void beginInit();
 bool admit();
 
