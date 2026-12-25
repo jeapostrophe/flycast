@@ -221,8 +221,10 @@ void configure(const char *mode, const char *image, const char *log, u32 corrupt
 			m = Emit;
 		else if (!strcmp(mode, "find"))
 			m = Find;
+		else if (!strcmp(mode, "check"))
+			m = Check;
 		else
-			AOT_CHECK(false, "the mode %s is none of load, interp, shape, emit, find", mode);
+			AOT_CHECK(false, "the mode %s is none of load, interp, shape, emit, find, check", mode);
 #else
 		else
 			AOT_CHECK(false, "the mode %s is neither load nor interp, the only ones a device core has", mode);
@@ -1123,6 +1125,10 @@ bool admit()
 	if (!why.empty())
 	{
 		fprintf(stderr, "flycast AOT: refused %s: %s; the interpreter runs instead\n", cfg.image.c_str(), why.c_str());
+#ifdef AOT_TOOLING
+		if (active == Check)
+			_exit(3);	// there is no image to check, and no game to run instead
+#endif
 		admission = Refused;
 		report(false, why);
 		return false;
@@ -1130,6 +1136,10 @@ bool admit()
 	admission = Admitted;
 	rdv_SetFailedToFindBlockHandler((void (*)())stub(StubMiss));
 	Sh4Recompiler::Instance->ResetCache();	// every FPCB entry now the image's miss stub
+#ifdef AOT_TOOLING
+	if (active == Check)
+		checkImage();
+#endif
 	vmReport("image loaded");
 	game.admitted = true;
 	report(true, imagePath + ": " + std::to_string(imageBlocks.size()) + " blocks");

@@ -664,10 +664,10 @@ public:
 					Label positive_shift, negative_shift, end;
 					const Register rs2 = regalloc.MapRegister(op.rs2);
 					Tbz(rs2, 31, &positive_shift);
-					Cmn(rs2, 32);
+					Tst(rs2, 0x1F);
 					B(&negative_shift, ne);
 					const Register rd = regalloc.MapRegister(op.rd);
-					// rs2 == -32 => rd = 0 (logical) or 0/-1 (arith)
+					// a negative multiple of 32 => rd = 0 (logical) or 0/-1 (arith)
 					if (op.op == shop_shld)
 						// Logical shift
 						//Lsr(rd, reg1, 31);

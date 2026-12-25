@@ -162,6 +162,7 @@ void Sh4Interpreter::ExecuteDelayslot_RTE()
 		u32 op = ReadNexOp();
 		// Now restore all SR bits
 		ctx->sr.setFull(ctx->ssr);
+		UpdateSR();	// the register banks too, as in the recompiler
 		// And execute
 		ExecuteOpcode(op);
 	} catch (const SH4ThrownException&) {
