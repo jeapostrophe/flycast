@@ -61,9 +61,11 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifdef __APPLE__
 #include <mach-o/loader.h>
@@ -134,6 +136,12 @@ static u32 modeKey(const fpscr_t& f)
 	return (f.PR ? KEY_PR : 0) | (f.SZ ? KEY_SZ : 0) | (f.RM == 1 ? KEY_RTZ : 0);
 }
 
+// A block without an FPU op compiles the same under every FPSCR mode: keyed under none
+static u32 blockKey(const RuntimeBlockInfo& block)
+{
+	return block.has_fpu_op ? modeKey(block.fpu_cfg) | KEY_FPU : 0;
+}
+
 static fpscr_t keyFpscr(u32 key)
 {
 	fpscr_t f{};
@@ -157,6 +165,24 @@ static Mode active = Off;
 static struct {
 	unsigned long compiled, installs, misses, interpRuns, interpInsns, checkFails, emitDiffers;
 } stats;
+
+// The admitted image's counts for the frontend (counts()), since the game loaded. `stats` counts for
+// the process and counts a block again after each cache reset (a state load makes one), so the
+// distinct blocks are kept here.
+static struct {
+	std::atomic<bool> admitted;
+	std::atomic<u64> found, missed, interpreted;
+	std::vector<bool> foundBlocks;			// by place in imageBlocks
+	std::unordered_set<u64> missedBlocks;	// address, and the FPSCR mode of one with an FPU op
+
+	void reset(size_t imageSize)
+	{
+		admitted = false;
+		found = missed = interpreted = 0;
+		foundBlocks.assign(imageSize, false);
+		missedBlocks.clear();
+	}
+} game;
 
 // 32 hex digits into 16 bytes, dashes skipped (an LC_UUID as otool prints it); false otherwise
 static bool parseHex16(const char *s, u8 out[16])
@@ -254,6 +280,16 @@ bool takeReport(int& admitted, std::string& detail)
 	reportPending = false;
 	admitted = reportAdmitted;
 	detail = reportDetail;
+	return true;
+}
+
+bool counts(u64 out[3])
+{
+	if (!game.admitted)
+		return false;
+	out[0] = game.found;
+	out[1] = game.missed;
+	out[2] = game.interpreted;
 	return true;
 }
 
@@ -509,8 +545,7 @@ void blockCompiled(const RuntimeBlockInfo *block)
 #ifdef AOT_TOOLING
 	if (active != Shape || logFile == nullptr)
 		return;
-	// a block without an FPU op compiles the same under every FPSCR mode: logged under none
-	u32 key = block->has_fpu_op ? modeKey(block->fpu_cfg) | KEY_FPU : 0;
+	const u32 key = blockKey(*block);
 	fprintf(logFile, "%08x %x %u %u %016llx", block->vaddr, key, block->sh4_code_size, block->host_code_size,
 			(unsigned long long)fnv(FNV_BASIS, (const void *)block->code, block->host_code_size));
 	for (u32 i = 0; i < block->sh4_code_size; i += 2)
@@ -572,6 +607,7 @@ static std::vector<u8> imageFde;
 
 static void releaseImage()
 {
+	game.reset(0);
 	badCode = nullptr;
 	imageUnwinder.clear();
 	imageBlocks.clear();
@@ -689,6 +725,7 @@ static std::string openImage(const std::string& path)
 	describeMainloopFrame(imageUnwinder);
 	AOT_CHECK(imageUnwinder.endAt(imageFde.data(), h.code_size) <= imageFde.size(), "the image's unwind info outgrew its buffer");
 	imagePath = path;
+	game.reset(imageBlocks.size());
 	fprintf(stderr, "flycast AOT load: %s: %u blocks, %u bytes of code, emitted by core %s at %p\n", path.c_str(), h.nblocks,
 			h.code_size, formatUuid(h.emit_uuid).c_str(), imageCode);
 	return std::string();
@@ -747,13 +784,19 @@ static DynarecCodeEntryPtr install(const ImageBlock& b)
 			"the code cache's offset %td moves the image's block at %08x", (ptrdiff_t)((const u8 *)CC_RW2RX(rbi->code) - (const u8 *)rbi->code), b.vaddr);
 	bm_AddBlock(rbi);
 	stats.installs++;
+	const size_t place = &b - imageBlocks.data();
+	if (!game.foundBlocks[place])
+	{
+		game.foundBlocks[place] = true;
+		game.found++;
+	}
 	return rbi->code;
 }
 
 /**** Interp: a block the image lacks, run on the interpreter ****/
 
 struct InterpBlock {
-	u32 vaddr, size, cycles;
+	u32 vaddr, key, size, cycles;
 	BlockEndType type;
 	std::vector<u16> bytes;
 	struct Division { u32 pc, reg[3]; bool isSigned; };
@@ -782,6 +825,7 @@ static bool decode(u32 pc, InterpBlock& e)
 	if (!rbi.Setup(pc, Sh4cntx.fpscr))
 		return false;
 	e.vaddr = pc;
+	e.key = blockKey(rbi);
 	e.size = rbi.sh4_code_size;
 	e.cycles = rbi.guest_cycles;
 	e.type = rbi.BlockType;	// after the optimiser, which can make a dynamic exit static
@@ -882,6 +926,7 @@ static DynarecCodeEntryPtr runInterp(InterpBlock& e)
 	}
 	ctx->cycle_counter = cc - (int)e.cycles - (int)(active == Interp ? cfg.corrupt : 0);
 	stats.interpRuns++;
+	game.interpreted++;
 
 	// the branch handlers run their delay slot through Sh4Interpreter::Instance
 	struct InstanceGuard {
@@ -961,6 +1006,8 @@ DynarecCodeEntryPtr miss(u32 pc)
 	InterpBlock e;
 	if (!decode(pc, e))
 		return (DynarecCodeEntryPtr)stub(StubDoInterrupts);
+	if (game.missedBlocks.insert(pc | (u64)e.key << 32).second)
+		game.missed++;
 	return runInterp(interpBlocks.emplace(fpcbSlot(pc), std::move(e)).first->second);
 }
 
@@ -1251,6 +1298,7 @@ bool admit()
 	rdv_SetFailedToFindBlockHandler((void (*)())stub(StubMiss));
 	Sh4Recompiler::Instance->ResetCache();	// every FPCB entry now the image's miss stub
 	vmReport("image loaded");
+	game.admitted = true;
 	report(true, imagePath + ": " + std::to_string(imageBlocks.size()) + " blocks");
 	return true;
 }

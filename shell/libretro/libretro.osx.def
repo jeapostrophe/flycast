@@ -26,3 +26,4 @@ _retro_get_region
 _retro_get_memory_data
 _retro_get_memory_size
 _rt_clock_set
+_rt_aot_counts

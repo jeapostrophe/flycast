@@ -53,6 +53,10 @@ void configure(const char *mode, const char *image, const char *log, u32 corrupt
 // What the core did with the image, once per decision (admit()'s): true while one is waiting for
 // the frontend, which retro_run hands it on the frontend's thread.
 bool takeReport(int& admitted, std::string& detail);
+// The admitted image's counts since the game loaded (libretro.cpp's rt_aot_counts): its distinct
+// blocks installed, the distinct blocks it lacked, and the block runs interpreted for those. False,
+// and `out` untouched, while no image is admitted.
+bool counts(u64 out[3]);
 Mode configured();
 Mode mode();
 // Blocks hold no host address, are never linked, and each checks its own bytes.
@@ -91,6 +95,7 @@ void resetCache();
 // Every other recompiler is the stock one.
 static inline void configure(const char *, const char *, const char *, u32, const char *) {}
 static inline bool takeReport(int&, std::string&) { return false; }
+static inline bool counts(u64 *) { return false; }
 static inline Mode configured() { return Off; }
 static inline Mode mode() { return Off; }
 static inline bool shaped() { return false; }

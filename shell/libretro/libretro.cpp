@@ -3979,3 +3979,12 @@ extern "C" RETRO_API void rt_clock_set(int64_t wall)
 {
 	rt_clock_wall = wall;
 }
+
+/* What the admitted AOT image (core/rec-ARM64/aot_arm64.cpp) has done since the game loaded, for the
+   line retro-trainer logs at each run's end (its emulator.rs, AOT_COUNTS_SYMBOL): the image's distinct
+   blocks installed, the distinct blocks it lacked, the block runs interpreted. 0, and `out`
+   untouched, while no image is admitted. Not part of the libretro API. */
+extern "C" RETRO_API int rt_aot_counts(uint64_t out[3])
+{
+	return aot::counts(out);
+}
